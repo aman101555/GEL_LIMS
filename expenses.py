@@ -266,7 +266,9 @@ def delete_expense(expense_id: int):
 # =====================================================================
 # DAILY EXPENSE  (daily cash cycle, shared by every user)
 #
-#   receipts in  ->  expenses out  ->  handover to AR / AS  ->  closing balance
+#   receipts in  ->  expenses out  ->  handovers to AR / AS / others  ->  closing balance
+#
+# A day can have ANY NUMBER of handovers (each one: who it went to + amount).
 #
 # The server only STORES the records. Opening / closing balances and the
 # week / month summaries are calculated by the page from these records.
@@ -276,11 +278,12 @@ def delete_expense(expense_id: int):
 # overwrite each other's entries.
 #
 #   daily_expense_days      one row per date that has non-default settings
+#   daily_expense_handovers cash handovers; as many per day as needed
 #   daily_expense_receipts  receipts; a receipt no. can only be recorded ONCE
 #   daily_expense_items     expenses paid out of the day's cash
 # =====================================================================
 
-HANDOVER_TO = ["AR", "AS"]
+HANDOVER_TO = ["AR", "AS", "OTHER"]       # OTHER = someone else, named in handover_name
 RECEIPT_SOURCES = ["existing", "new"]
 _DAILY_LOCK = 7354             # pg advisory-lock key — serialises first-time table creation
 _daily_ready = False
@@ -303,6 +306,7 @@ def ensure_daily_tables(cur):
             updated_at         TIMESTAMP      NOT NULL DEFAULT NOW()
         )
     """)
+    cur.execute("ALTER TABLE daily_expense_days ADD COLUMN IF NOT EXISTS handover_name TEXT NOT NULL DEFAULT ''")
     cur.execute("""
         CREATE TABLE IF NOT EXISTS daily_expense_receipts (
             receipt_id   SERIAL PRIMARY KEY,
@@ -327,6 +331,26 @@ def ensure_daily_tables(cur):
         )
     """)
     cur.execute("CREATE INDEX IF NOT EXISTS idx_daily_items_date ON daily_expense_items (day_date)")
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS daily_expense_handovers (
+            handover_id  SERIAL PRIMARY KEY,
+            day_date     DATE           NOT NULL,
+            to_who       TEXT           NOT NULL,
+            to_name      TEXT           NOT NULL DEFAULT '',
+            amount       NUMERIC(12, 2) NOT NULL,
+            created_at   TIMESTAMP      NOT NULL DEFAULT NOW()
+        )
+    """)
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_daily_handovers_date ON daily_expense_handovers (day_date)")
+    # One-time move of the old "single handover per day" (stored on daily_expense_days)
+    # into the new table. Once moved, handover_override is set to NULL, so re-running is a no-op.
+    cur.execute("""
+        INSERT INTO daily_expense_handovers (day_date, to_who, to_name, amount)
+        SELECT day_date, handover_to, handover_name, handover_override
+          FROM daily_expense_days
+         WHERE handover_override IS NOT NULL AND handover_override > 0
+    """)
+    cur.execute("UPDATE daily_expense_days SET handover_override = NULL WHERE handover_override IS NOT NULL")
 
 
 def _set_daily_ready():
@@ -367,7 +391,7 @@ def _receipt_key(v: str) -> str:
 def _blank_day():
     return {
         "receipts": [], "expenses": [],
-        "handoverTo": "AR", "handoverOverride": None,
+        "handovers": [],
         "clearOutstanding": False, "carryForward": True, "openingManual": 0,
     }
 
@@ -384,9 +408,13 @@ class DailyItemIn(BaseModel):
     reason: str
 
 
+class DailyHandoverIn(BaseModel):
+    to: str                                 # AR | AS | OTHER
+    name: str = ""                          # who, when `to` is OTHER
+    amount: Decimal
+
+
 class DailySettingsIn(BaseModel):
-    handover_to: str = "AR"                 # AR | AS
-    handover_override: Optional[Decimal] = None   # None = hand over everything available
     clear_outstanding: bool = False
     carry_forward: bool = True
     opening_manual: Decimal = Decimal("0")  # only used for the very first recorded day
@@ -406,14 +434,11 @@ def daily_all():
             return days.setdefault(d.isoformat(), _blank_day())
 
         cur.execute("""
-            SELECT day_date, handover_to, handover_override, clear_outstanding,
-                   carry_forward, opening_manual
+            SELECT day_date, clear_outstanding, carry_forward, opening_manual
             FROM daily_expense_days
         """)
-        for d, to, override, clear, carry, opening in cur.fetchall():
+        for d, clear, carry, opening in cur.fetchall():
             x = day_of(d)
-            x["handoverTo"] = to
-            x["handoverOverride"] = None if override is None else float(override)
             x["clearOutstanding"] = bool(clear)
             x["carryForward"] = bool(carry)
             x["openingManual"] = float(opening or 0)
@@ -430,35 +455,34 @@ def daily_all():
         for iid, d, amount, reason in cur.fetchall():
             day_of(d)["expenses"].append({"id": iid, "amount": float(amount), "reason": reason})
 
+        cur.execute("""
+            SELECT handover_id, day_date, to_who, to_name, amount
+            FROM daily_expense_handovers ORDER BY handover_id
+        """)
+        for hid, d, to, name, amount in cur.fetchall():
+            day_of(d)["handovers"].append(
+                {"id": hid, "to": to, "name": name or "", "amount": float(amount)})
+
         return {"days": days}
     return _with_daily(work)
 
 
 @router.put("/daily/{day}/settings")
 def daily_save_settings(day: date, body: DailySettingsIn):
-    """Save one day's handover / carry-forward settings (creates the row if needed)."""
-    to = (body.handover_to or "").strip().upper()
-    if to not in HANDOVER_TO:
-        raise HTTPException(400, "Handover must be to AR or AS")
-    override = None
-    if body.handover_override is not None:
-        override = max(Decimal("0"), body.handover_override.quantize(_CENT, rounding=ROUND_HALF_UP))
+    """Save one day's carry-forward / clear-outstanding / opening settings (creates the row if needed)."""
     opening = body.opening_manual.quantize(_CENT, rounding=ROUND_HALF_UP)
 
     def work(cur):
         cur.execute("""
             INSERT INTO daily_expense_days
-                (day_date, handover_to, handover_override, clear_outstanding,
-                 carry_forward, opening_manual, updated_at)
-            VALUES (%s, %s, %s, %s, %s, %s, NOW())
+                (day_date, clear_outstanding, carry_forward, opening_manual, updated_at)
+            VALUES (%s, %s, %s, %s, NOW())
             ON CONFLICT (day_date) DO UPDATE SET
-                handover_to       = EXCLUDED.handover_to,
-                handover_override = EXCLUDED.handover_override,
                 clear_outstanding = EXCLUDED.clear_outstanding,
                 carry_forward     = EXCLUDED.carry_forward,
                 opening_manual    = EXCLUDED.opening_manual,
                 updated_at        = NOW()
-        """, (day, to, override, body.clear_outstanding, body.carry_forward, opening))
+        """, (day, body.clear_outstanding, body.carry_forward, opening))
         return {"message": "Saved", "day": day.isoformat()}
     return _with_daily(work)
 
@@ -499,6 +523,52 @@ def daily_delete_receipt(receipt_id: int):
         if not cur.fetchone():
             raise HTTPException(404, "Receipt not found")
         return {"message": "Receipt removed", "id": receipt_id}
+    return _with_daily(work)
+
+
+@router.post("/daily/{day}/handovers")
+def daily_add_handover(day: date, body: DailyHandoverIn):
+    """Record one cash handover. A day can have as many as needed."""
+    to = (body.to or "").strip().upper()
+    if to not in HANDOVER_TO:
+        raise HTTPException(400, "Handover must be to AR, AS or Other")
+    name = (body.name or "").strip()[:100] if to == "OTHER" else ""
+    amount = body.amount.quantize(_CENT, rounding=ROUND_HALF_UP)
+    if amount <= 0:
+        raise HTTPException(400, "Amount must be greater than zero")
+
+    def work(cur):
+        cur.execute("""
+            INSERT INTO daily_expense_handovers (day_date, to_who, to_name, amount)
+            VALUES (%s, %s, %s, %s) RETURNING handover_id
+        """, (day, to, name, amount))
+        return {"id": cur.fetchone()[0], "to": to, "name": name, "amount": float(amount)}
+    return _with_daily(work)
+
+
+@router.delete("/daily/handovers/{handover_id}")
+def daily_delete_handover(handover_id: int):
+    def work(cur):
+        cur.execute("DELETE FROM daily_expense_handovers WHERE handover_id = %s RETURNING handover_id", (handover_id,))
+        if not cur.fetchone():
+            raise HTTPException(404, "Handover not found")
+        return {"message": "Handover removed", "id": handover_id}
+    return _with_daily(work)
+
+
+@router.delete("/daily/{day}")
+def daily_clear_day(day: date):
+    """Delete everything recorded for one date: receipts, expenses and the day's settings."""
+    def work(cur):
+        cur.execute("DELETE FROM daily_expense_receipts WHERE day_date = %s", (day,))
+        receipts = cur.rowcount
+        cur.execute("DELETE FROM daily_expense_items WHERE day_date = %s", (day,))
+        items = cur.rowcount
+        cur.execute("DELETE FROM daily_expense_handovers WHERE day_date = %s", (day,))
+        handovers = cur.rowcount
+        cur.execute("DELETE FROM daily_expense_days WHERE day_date = %s", (day,))
+        return {"message": f"Cleared {day.isoformat()}", "day": day.isoformat(),
+                "receipts": receipts, "expenses": items, "handovers": handovers}
     return _with_daily(work)
 
 
@@ -557,20 +627,18 @@ def daily_import(body: DailyImportIn):
                 SELECT 1 FROM daily_expense_days     WHERE day_date = %s
                 UNION ALL SELECT 1 FROM daily_expense_receipts WHERE day_date = %s
                 UNION ALL SELECT 1 FROM daily_expense_items    WHERE day_date = %s
+                UNION ALL SELECT 1 FROM daily_expense_handovers WHERE day_date = %s
                 LIMIT 1
-            """, (dk, dk, dk))
+            """, (dk, dk, dk, dk))
             if cur.fetchone():
                 skipped += 1
                 continue
 
-            to = str(d.get("handoverTo") or "AR").upper()
-            override = _money_or_none(d.get("handoverOverride")) if d.get("handoverOverride") is not None else None
             cur.execute("""
                 INSERT INTO daily_expense_days
-                    (day_date, handover_to, handover_override, clear_outstanding, carry_forward, opening_manual)
-                VALUES (%s, %s, %s, %s, %s, %s)
-            """, (dk, to if to in HANDOVER_TO else "AR",
-                  None if override is None else max(Decimal("0"), override),
+                    (day_date, clear_outstanding, carry_forward, opening_manual)
+                VALUES (%s, %s, %s, %s)
+            """, (dk,
                   bool(d.get("clearOutstanding", False)),
                   bool(d.get("carryForward", True)),
                   _money_or_none(d.get("openingManual") or 0) or Decimal("0.00")))
@@ -589,6 +657,27 @@ def daily_import(body: DailyImportIn):
                     ON CONFLICT (receipt_key) DO NOTHING
                 """, (dk, no, _receipt_key(no), amount, mode,
                       "existing" if r.get("source") == "existing" else "new"))
+
+            # handovers: new shape is a list; the old browser copy held a single handover per day
+            hos = d.get("handovers")
+            if not isinstance(hos, list):
+                hos = []
+                if d.get("handoverOverride") is not None:
+                    hos = [{"to": d.get("handoverTo"), "name": d.get("handoverName"),
+                            "amount": d.get("handoverOverride")}]
+            for h in hos:
+                if not isinstance(h, dict):
+                    continue
+                to = str(h.get("to") or "AR").strip().upper()
+                if to not in HANDOVER_TO:
+                    to = "AR"
+                amount = _money_or_none(h.get("amount"))
+                if amount is None or amount <= 0:
+                    continue
+                cur.execute("""
+                    INSERT INTO daily_expense_handovers (day_date, to_who, to_name, amount)
+                    VALUES (%s, %s, %s, %s)
+                """, (dk, to, str(h.get("name") or "").strip()[:100] if to == "OTHER" else "", amount))
 
             for x in d.get("expenses") or []:
                 if not isinstance(x, dict):

@@ -687,6 +687,42 @@ except Exception as _e:
 
 
 # ---------------------------
+# Search Test Requests (fast, capped - used by the header search bar)
+# NOTE: must stay ABOVE the "/{test_request_id}" routes.
+# ---------------------------
+@router.get("/search")
+def search_test_requests(q: str = "", limit: int = 8):
+    q = (q or "").strip()
+    if not q:
+        return []
+    limit = max(1, min(limit, 25))
+    # escape LIKE wildcards typed by the user
+    pattern = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+    conn = get_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute("""
+            SELECT tr.test_request_id, tr.request_no, tr.status, p.project_name
+            FROM test_requests tr
+            JOIN projects p ON tr.project_id = p.project_id
+            WHERE tr.request_no ILIKE %s
+               OR tr.test_request_id::text = %s
+            ORDER BY tr.created_at::date DESC, tr.test_request_id DESC
+            LIMIT %s
+        """, (pattern, q, limit))
+        return [
+            {"test_request_id": r[0], "request_no": r[1], "status": r[2], "project_name": r[3]}
+            for r in cur.fetchall()
+        ]
+    except Exception as e:
+        raise HTTPException(500, str(e))
+    finally:
+        cur.close()
+        conn.close()
+
+
+# ---------------------------
 # Get All Test Requests
 # ---------------------------
 @router.get("/")
@@ -709,7 +745,7 @@ def get_all_test_requests():
                 p.plot_no
             FROM test_requests tr
             JOIN projects p ON tr.project_id = p.project_id
-            ORDER BY tr.created_at DESC
+            ORDER BY tr.created_at::date DESC, tr.test_request_id DESC
         """)
 
         test_requests = [
@@ -1154,6 +1190,48 @@ def get_test_request(test_request_id: int):
                 "item_id": r[5]  # Include actual item_id for reference
             })
 
+        # Samples (GS) and GRs created from this GQ, for the View modal.
+        # One GS row per physical sample label (e.g. GS-101126-001/1-3); the tests that
+        # share that label are listed on the row. GR status is derived: no reports row =>
+        # GENERATED, else the report's own status (same rule as gr_workflow._gr_status_sql).
+        cur.execute("""
+            SELECT s.physical_sample_no, s.assigned_test_name, g.gr_no
+            FROM samples s
+            LEFT JOIN gr_reports g ON g.gr_id = s.gr_id
+            WHERE s.request_id = %s
+            ORDER BY s.range_start NULLS LAST, s.sample_id
+        """, (test_request_id,))
+        gs_map, gr_gs, gr_tests = {}, {}, {}
+        for label, test_name, gr_no in cur.fetchall():
+            gs = gs_map.setdefault(label, {"gs_no": label, "tests": [], "gr_no": None})
+            if test_name and test_name not in gs["tests"]:
+                gs["tests"].append(test_name)
+            if gr_no:
+                gs["gr_no"] = gr_no
+                gr_gs.setdefault(gr_no, [])
+                if label not in gr_gs[gr_no]:
+                    gr_gs[gr_no].append(label)
+                gr_tests.setdefault(gr_no, [])
+                if test_name and test_name not in gr_tests[gr_no]:
+                    gr_tests[gr_no].append(test_name)
+
+        cur.execute("""
+            SELECT g.gr_no,
+                   COALESCE(
+                       (SELECT r.status FROM reports r WHERE r.report_no = g.gr_no
+                        ORDER BY r.linked_to_report_id NULLS FIRST, r.report_id LIMIT 1),
+                       'GENERATED')
+            FROM gr_reports g
+            WHERE g.test_request_id = %s
+            ORDER BY g.gr_date, g.gr_seq
+        """, (test_request_id,))
+        grs = [{
+            "gr_no": r[0],
+            "status": r[1],
+            "gs_nos": gr_gs.get(r[0], []),
+            "tests": gr_tests.get(r[0], []),
+        } for r in cur.fetchall()]
+
         return {
             "test_request_id": header[0],
             "request_no": header[1],
@@ -1164,7 +1242,9 @@ def get_test_request(test_request_id: int):
             "project_no": header[6],
             "project_name": header[7],
             "template_type": header[8] or "soil",
-            "items": items
+            "items": items,
+            "samples": list(gs_map.values()),
+            "grs": grs,
         }
 
     except Exception as e:
