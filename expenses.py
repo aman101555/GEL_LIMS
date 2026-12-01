@@ -319,6 +319,7 @@ def ensure_daily_tables(cur):
             created_at   TIMESTAMP      NOT NULL DEFAULT NOW()
         )
     """)
+    cur.execute("ALTER TABLE daily_expense_receipts ADD COLUMN IF NOT EXISTS highlighted BOOLEAN NOT NULL DEFAULT FALSE")
     cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS ux_daily_receipts_key ON daily_expense_receipts (receipt_key)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_daily_receipts_date ON daily_expense_receipts (day_date)")
     cur.execute("""
@@ -403,6 +404,10 @@ class DailyReceiptIn(BaseModel):
     source: str = "new"                     # existing (found in invoices) | new
 
 
+class DailyHighlightIn(BaseModel):
+    highlighted: bool                       # shade this receipt green in the Excel file
+
+
 class DailyItemIn(BaseModel):
     amount: Decimal
     reason: str
@@ -444,12 +449,13 @@ def daily_all():
             x["openingManual"] = float(opening or 0)
 
         cur.execute("""
-            SELECT receipt_id, day_date, receipt_no, amount, mode, source
+            SELECT receipt_id, day_date, receipt_no, amount, mode, source, highlighted
             FROM daily_expense_receipts ORDER BY receipt_id
         """)
-        for rid, d, no, amount, mode, source in cur.fetchall():
+        for rid, d, no, amount, mode, source, hl in cur.fetchall():
             day_of(d)["receipts"].append(
-                {"id": rid, "no": no, "amount": float(amount), "mode": mode, "source": source})
+                {"id": rid, "no": no, "amount": float(amount), "mode": mode, "source": source,
+                 "highlight": bool(hl)})
 
         cur.execute("SELECT item_id, day_date, amount, reason FROM daily_expense_items ORDER BY item_id")
         for iid, d, amount, reason in cur.fetchall():
@@ -512,7 +518,20 @@ def daily_add_receipt(day: date, body: DailyReceiptIn):
             RETURNING receipt_id
         """, (day, no, key, amount, mode, source))
         rid = cur.fetchone()[0]
-        return {"id": rid, "no": no, "amount": float(amount), "mode": mode, "source": source}
+        return {"id": rid, "no": no, "amount": float(amount), "mode": mode, "source": source,
+                "highlight": False}
+    return _with_daily(work)
+
+
+@router.put("/daily/receipts/{receipt_id}/highlight")
+def daily_highlight_receipt(receipt_id: int, body: DailyHighlightIn):
+    """Tick / untick the green highlight of one receipt (used by the Excel download)."""
+    def work(cur):
+        cur.execute("UPDATE daily_expense_receipts SET highlighted = %s WHERE receipt_id = %s RETURNING receipt_id",
+                    (body.highlighted, receipt_id))
+        if not cur.fetchone():
+            raise HTTPException(404, "Receipt not found")
+        return {"id": receipt_id, "highlighted": body.highlighted}
     return _with_daily(work)
 
 
