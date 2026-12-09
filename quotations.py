@@ -570,7 +570,33 @@ def create_revision(quotation_id: int):
             SELECT %s, description, test_standard, unit_rate, quantity
             FROM quotation_items
             WHERE quotation_id = %s
+              AND micro_sample_id IS NULL
         """, (new_qid, quotation_id))
+
+        # Microbiology samples: copy each sample, then its parameters, re-linked
+        cur.execute("""
+            SELECT micro_sample_id, sample_seq, sample_details, site_temp_time, lab_temp_time
+            FROM micro_samples
+            WHERE quotation_id = %s
+            ORDER BY sample_seq
+        """, (quotation_id,))
+        for old_ms_id, seq, details, site_tt, lab_tt in cur.fetchall():
+            cur.execute("""
+                INSERT INTO micro_samples (quotation_id, sample_seq, sample_details, site_temp_time, lab_temp_time)
+                VALUES (%s, %s, %s, %s, %s)
+                RETURNING micro_sample_id
+            """, (new_qid, seq, details, site_tt, lab_tt))
+            new_ms_id = cur.fetchone()[0]
+            cur.execute("""
+                INSERT INTO quotation_items
+                    (quotation_id, catalog_id, item_code, description, test_standard,
+                     unit, unit_rate, quantity, micro_sample_id)
+                SELECT %s, catalog_id, item_code, description, test_standard,
+                       unit, unit_rate, quantity, %s
+                FROM quotation_items
+                WHERE micro_sample_id = %s
+                ORDER BY item_id
+            """, (new_qid, new_ms_id, old_ms_id))
 
         cur.execute("""
             UPDATE quotations
@@ -941,10 +967,13 @@ def quotation_details(quotation_id: int):
             raise HTTPException(404, "Quotation not found")
 
         cur.execute("""
-            SELECT description, test_standard, unit_rate, quantity, amount, net_unit
-            FROM quotation_items
-            WHERE quotation_id = %s
-            ORDER BY item_id
+            SELECT qi.description, qi.test_standard, qi.unit_rate, qi.quantity,
+                   qi.amount, qi.net_unit, qi.item_id, qi.micro_sample_id,
+                   ms.sample_seq, ms.sample_details, qi.unit
+            FROM quotation_items qi
+            LEFT JOIN micro_samples ms ON ms.micro_sample_id = qi.micro_sample_id
+            WHERE qi.quotation_id = %s
+            ORDER BY qi.item_id
         """, (quotation_id,))
 
         items = [
@@ -954,10 +983,17 @@ def quotation_details(quotation_id: int):
                 "unit_rate": float(r[2]),
                 "quantity": r[3],
                 "amount": float(r[4]),
-                "net_unit": r[5]
+                "net_unit": r[5],
+                "item_id": r[6],
+                "micro_sample_id": r[7],
+                "sample_seq": r[8],
+                "sample_details": r[9],
+                "unit": r[10],
             }
             for r in cur.fetchall()
         ]
+
+        micro_samples = _fetch_micro_samples(cur, quotation_id)
 
         # Also check if edited file exists
         has_edited_file = _edited_file_exists(quotation_id)
@@ -981,6 +1017,7 @@ def quotation_details(quotation_id: int):
             "project_name": row[15],
             "location": row[16],
             "items": items,
+            "micro_samples": micro_samples,
             "has_edited_file": has_edited_file,
         }
 
@@ -1205,7 +1242,7 @@ def delete_item(quotation_id: int, item_index: int):
             raise HTTPException(400, "Only DRAFT quotations can be modified")
 
         cur.execute("""
-            SELECT item_id
+            SELECT item_id, micro_sample_id
             FROM quotation_items
             WHERE quotation_id = %s
             ORDER BY item_id
@@ -1217,9 +1254,19 @@ def delete_item(quotation_id: int, item_index: int):
         if not item:
             raise HTTPException(404, "Item not found")
 
-        item_id = item[0]
+        item_id, micro_sample_id = item
 
         cur.execute("DELETE FROM quotation_items WHERE item_id = %s", (item_id,))
+
+        # Microbiology: a sample with no parameters left is removed too
+        if micro_sample_id:
+            cur.execute("""
+                DELETE FROM micro_samples ms
+                WHERE ms.micro_sample_id = %s
+                  AND NOT EXISTS (
+                      SELECT 1 FROM quotation_items qi WHERE qi.micro_sample_id = ms.micro_sample_id
+                  )
+            """, (micro_sample_id,))
 
         cur.execute("""
             UPDATE quotations
@@ -1439,6 +1486,265 @@ def send_quotation_email(quotation_id: int, payload: SendEmailPayload):
         return {"message": f"Quotation emailed successfully to {payload.to_email.strip()}"}
 
     except HTTPException:
+        raise
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(500, str(e))
+    finally:
+        cur.close()
+        conn.close()
+
+
+
+# ============================================================
+# MICROBIOLOGY  (one sample -> many parameters)
+# ------------------------------------------------------------
+# micro_samples holds the sample (details, site/lab temp-time, ...).
+# Each parameter is a normal quotation_items row (qty 1, priced from the
+# catalog) with micro_sample_id pointing at its sample. So totals, invoices,
+# GR/GS and test-request allocation keep working on quotation_items as before.
+# ============================================================
+
+MICRO_GROUP = "Microbiology"
+
+
+class MicroSampleIn(BaseModel):
+    sample_details: str
+    site_temp_time: Optional[str] = None
+    lab_temp_time: Optional[str] = None
+    catalog_ids: List[int]
+
+
+class MicroSamplesCreate(BaseModel):
+    samples: List[MicroSampleIn]
+
+
+class MicroSampleUpdate(BaseModel):
+    sample_details: Optional[str] = None
+    site_temp_time: Optional[str] = None
+    lab_temp_time: Optional[str] = None
+
+
+def _fetch_micro_samples(cur, quotation_id):
+    """Samples of a quotation, each with its parameters (ordered)."""
+    cur.execute("""
+        SELECT micro_sample_id, sample_seq, sample_details, site_temp_time, lab_temp_time
+        FROM micro_samples
+        WHERE quotation_id = %s
+        ORDER BY sample_seq, micro_sample_id
+    """, (quotation_id,))
+    samples = [
+        {
+            "micro_sample_id": r[0],
+            "sample_seq": r[1],
+            "sample_details": r[2],
+            "site_temp_time": r[3],
+            "lab_temp_time": r[4],
+            "parameters": [],
+        }
+        for r in cur.fetchall()
+    ]
+    if not samples:
+        return samples
+
+    by_id = {s["micro_sample_id"]: s for s in samples}
+    cur.execute("""
+        SELECT item_id, micro_sample_id, catalog_id, item_code, description,
+               test_standard, unit, unit_rate
+        FROM quotation_items
+        WHERE quotation_id = %s AND micro_sample_id IS NOT NULL
+        ORDER BY item_id
+    """, (quotation_id,))
+    for r in cur.fetchall():
+        if r[1] in by_id:
+            by_id[r[1]]["parameters"].append({
+                "item_id": r[0],
+                "catalog_id": r[2],
+                "item_code": r[3],
+                "description": r[4],
+                "test_standard": r[5],
+                "unit": r[6],          # TAT
+                "unit_rate": float(r[7] or 0),
+            })
+    return samples
+
+
+def _recalc_quotation_totals(cur, quotation_id):
+    cur.execute("""
+        UPDATE quotations
+        SET total_amount = COALESCE(sub.total, 0),
+            vat = COALESCE(sub.total, 0) * %s,
+            grand_total = COALESCE(sub.total, 0) * (1 + %s)
+        FROM (
+            SELECT SUM(amount) AS total
+            FROM quotation_items
+            WHERE quotation_id = %s
+        ) sub
+        WHERE quotations.quotation_id = %s
+        RETURNING total_amount, vat, grand_total
+    """, (VAT_RATE, VAT_RATE, quotation_id, quotation_id))
+    t = cur.fetchone()
+    return {"total_amount": float(t[0]), "vat": float(t[1]), "grand_total": float(t[2])}
+
+
+@router.get("/{quotation_id}/micro-samples", summary="List Microbiology Samples of a Quotation")
+def list_micro_samples(quotation_id: int):
+    conn = get_connection()
+    cur = conn.cursor()
+    try:
+        return _fetch_micro_samples(cur, quotation_id)
+    except Exception as e:
+        raise HTTPException(500, str(e))
+    finally:
+        cur.close()
+        conn.close()
+
+
+@router.post("/{quotation_id}/micro-samples", summary="Add Microbiology Samples (each with 1+ parameters)")
+def add_micro_samples(quotation_id: int, payload: MicroSamplesCreate):
+    conn = get_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT status FROM quotations WHERE quotation_id = %s", (quotation_id,))
+        qrow = cur.fetchone()
+        if qrow is None:
+            raise HTTPException(404, "Quotation not found")
+        if qrow[0] == "REJECTED":
+            raise HTTPException(400, "Rejected quotations cannot be modified")
+        if not payload.samples:
+            raise HTTPException(400, "Add at least one sample")
+
+        wanted = {cid for s in payload.samples for cid in s.catalog_ids}
+        cur.execute("""
+            SELECT catalog_id, code, description, test_standard, unit, unit_rate
+            FROM price_catalog
+            WHERE catalog_id = ANY(%s) AND active = true AND group_name = %s
+        """, (list(wanted), MICRO_GROUP))
+        catalog = {r[0]: r for r in cur.fetchall()}
+        bad = wanted - set(catalog)
+        if bad:
+            raise HTTPException(400, f"Not active Microbiology tests: {sorted(bad)}")
+
+        cur.execute(
+            "SELECT COALESCE(MAX(sample_seq), 0) FROM micro_samples WHERE quotation_id = %s",
+            (quotation_id,),
+        )
+        seq = cur.fetchone()[0]
+
+        created = []
+        for i, s in enumerate(payload.samples, start=1):
+            details = (s.sample_details or "").strip()
+            if not details:
+                raise HTTPException(400, f"Sample {i}: sample details are required")
+            if not s.catalog_ids:
+                raise HTTPException(400, f"Sample {i}: select at least one parameter")
+
+            seq += 1
+            cur.execute("""
+                INSERT INTO micro_samples (quotation_id, sample_seq, sample_details, site_temp_time, lab_temp_time)
+                VALUES (%s, %s, %s, %s, %s)
+                RETURNING micro_sample_id
+            """, (quotation_id, seq, details, s.site_temp_time, s.lab_temp_time))
+            ms_id = cur.fetchone()[0]
+
+            item_ids = []
+            for cid in dict.fromkeys(s.catalog_ids):          # de-dupe, keep order
+                _, code, desc, std, unit, rate = catalog[cid]
+                cur.execute("""
+                    INSERT INTO quotation_items
+                        (quotation_id, catalog_id, item_code, description, test_standard,
+                         unit, unit_rate, quantity, micro_sample_id)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, 1, %s)
+                    RETURNING item_id
+                """, (quotation_id, cid, code, desc, std, unit, rate, ms_id))
+                item_ids.append(cur.fetchone()[0])
+
+            created.append({"micro_sample_id": ms_id, "sample_seq": seq, "item_ids": item_ids})
+
+        totals = _recalc_quotation_totals(cur, quotation_id)
+        conn.commit()
+        return {"message": "Microbiology samples added", "samples": created, "totals": totals}
+
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(500, str(e))
+    finally:
+        cur.close()
+        conn.close()
+
+
+@router.put("/{quotation_id}/micro-samples/{micro_sample_id}", summary="Edit Microbiology Sample Details")
+def update_micro_sample(quotation_id: int, micro_sample_id: int, payload: MicroSampleUpdate):
+    conn = get_connection()
+    cur = conn.cursor()
+    try:
+        fields = payload.dict(exclude_unset=True)
+        if "sample_details" in fields:
+            fields["sample_details"] = (fields["sample_details"] or "").strip()
+            if not fields["sample_details"]:
+                raise HTTPException(400, "Sample details cannot be empty")
+        if not fields:
+            raise HTTPException(400, "Nothing to update")
+
+        sets = ", ".join(f"{k} = %s" for k in fields)           # keys come from the Pydantic model
+        cur.execute(
+            f"UPDATE micro_samples SET {sets} WHERE micro_sample_id = %s AND quotation_id = %s RETURNING micro_sample_id",
+            (*fields.values(), micro_sample_id, quotation_id),
+        )
+        if cur.fetchone() is None:
+            raise HTTPException(404, "Sample not found on this quotation")
+        conn.commit()
+        return {"message": "Sample updated"}
+
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(500, str(e))
+    finally:
+        cur.close()
+        conn.close()
+
+
+@router.delete("/{quotation_id}/micro-samples/{micro_sample_id}", summary="Delete Microbiology Sample and its Parameters")
+def delete_micro_sample(quotation_id: int, micro_sample_id: int):
+    conn = get_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT status FROM quotations WHERE quotation_id = %s", (quotation_id,))
+        qrow = cur.fetchone()
+        if qrow is None:
+            raise HTTPException(404, "Quotation not found")
+        if qrow[0] not in ("DRAFT", "APPROVED"):
+            raise HTTPException(400, "Only DRAFT quotations can be modified")
+
+        cur.execute(
+            "SELECT 1 FROM micro_samples WHERE micro_sample_id = %s AND quotation_id = %s",
+            (micro_sample_id, quotation_id),
+        )
+        if cur.fetchone() is None:
+            raise HTTPException(404, "Sample not found on this quotation")
+
+        # parameters first (explicit, so a downstream-FK block gives a clear message)
+        try:
+            cur.execute("DELETE FROM quotation_items WHERE micro_sample_id = %s", (micro_sample_id,))
+            cur.execute("DELETE FROM micro_samples WHERE micro_sample_id = %s", (micro_sample_id,))
+        except Exception as fk_err:
+            conn.rollback()
+            if "foreign key" in str(fk_err).lower():
+                raise HTTPException(409, "This sample is already used in a test request / invoice and cannot be deleted")
+            raise
+
+        totals = _recalc_quotation_totals(cur, quotation_id)
+        conn.commit()
+        return {"message": "Sample deleted", "totals": totals}
+
+    except HTTPException:
+        conn.rollback()
         raise
     except Exception as e:
         conn.rollback()

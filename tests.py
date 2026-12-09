@@ -1264,6 +1264,11 @@ def _gq_delete_scan(cur, test_request_id: int) -> dict:
     if not row:
         raise HTTPException(404, "Test request not found")
     request_no = row[0]
+    project_id = row[1]
+    cur.execute("SELECT COALESCE(is_walk_in, FALSE), quotation_id FROM projects WHERE project_id = %s", (project_id,))
+    prow = cur.fetchone()
+    is_walk_in = bool(prow[0]) if prow else False
+    quotation_id = prow[1] if prow else None
 
     cur.execute("SELECT sample_id FROM samples WHERE request_id = %s", (test_request_id,))
     sample_ids = [r[0] for r in cur.fetchall()]
@@ -1312,9 +1317,31 @@ def _gq_delete_scan(cur, test_request_id: int) -> dict:
     if not blocked_all and locked:
         blocked_all = f"{locked} report(s) are approved and locked, so they cannot be deleted."
 
+    # A walk-in GQ's tests are taken off the LP when the GQ is deleted. That cannot be done once those
+    # tests are on a Payment Advice or an invoice, because those documents still point at them.
+    if is_walk_in:
+        cur.execute(
+            """
+            SELECT COUNT(*) FROM test_request_items tri
+            WHERE tri.test_request_id = %s
+              AND ( EXISTS (SELECT 1 FROM walk_in_items w
+                            WHERE w.quotation_item_id = tri.quotation_item_id
+                              AND (COALESCE(w.invoiced, FALSE) OR COALESCE(w.pa_generated, FALSE)))
+                 OR EXISTS (SELECT 1 FROM invoice_items ii WHERE ii.quotation_item_id = tri.quotation_item_id) )
+            """,
+            (test_request_id,),
+        )
+        billed = int(cur.fetchone()[0])
+        if billed:
+            msg = (f"{request_no} has {billed} test line(s) that are already on a Payment Advice / invoice. "
+                   "Remove them from it first.")
+            blocked_gq = blocked_gq or msg
+            blocked_all = blocked_all or msg
+
     return {
         "request_no": request_no, "sample_ids": sample_ids, "gr_ids": [g[0] for g in grs], "gr_nos": gr_nos,
         "reports": reports, "blocked_gq": blocked_gq, "blocked_all": blocked_all,
+        "is_walk_in": is_walk_in, "project_id": project_id, "quotation_id": quotation_id,
     }
 
 
@@ -1324,8 +1351,12 @@ def delete_preview(test_request_id: int):
     cur = conn.cursor()
     try:
         sc = _gq_delete_scan(cur, test_request_id)
+        cur.execute("SELECT COALESCE(SUM(COALESCE(quantity, 1)), 0) FROM test_request_items WHERE test_request_id = %s",
+                    (test_request_id,))
         return {
             "request_no": sc["request_no"],
+            "is_walk_in": sc["is_walk_in"],
+            "tests": int(cur.fetchone()[0]),
             "samples": len(sc["sample_ids"]),
             "grs": len(sc["gr_nos"]),
             "reports": len({r[1] for r in sc["reports"]}),
@@ -1342,14 +1373,77 @@ def delete_preview(test_request_id: int):
         conn.close()
 
 
+def _remove_gq_tests_from_lp(cur, project_id: int, quotation_id: int, held: list) -> int:
+    """
+    A walk-in GQ's tests belong to that GQ: when it is deleted they come off the LP as well, instead of
+    going back to "not on a GQ yet". `held` = [(quotation_item_id, quantity this GQ held)].
+    A line another GQ still uses is only reduced; a line nobody else uses is deleted. Must run after this
+    GQ's own test_request_items rows are gone. Returns how many tests were removed.
+    """
+    from gr_workflow import sync_instances, recalc_quotation_totals
+
+    removed = 0
+    gone, shrunk = [], []
+    for qi_id, qty in held:
+        cur.execute("SELECT quantity FROM quotation_items WHERE item_id = %s AND quotation_id = %s FOR UPDATE",
+                    (qi_id, quotation_id))
+        row = cur.fetchone()
+        if not row:
+            continue
+        old_qty = max(int(row[0] or 1), 1)
+        cur.execute("SELECT COALESCE(SUM(COALESCE(quantity, 1)), 0) FROM test_request_items WHERE quotation_item_id = %s",
+                    (qi_id,))
+        used_elsewhere = int(cur.fetchone()[0])            # what other GQs still hold of this line
+        new_qty = max(old_qty - qty, used_elsewhere)
+        removed += old_qty - new_qty
+        if new_qty <= 0:
+            gone.append(qi_id)
+        elif new_qty != old_qty:
+            cur.execute("UPDATE quotation_items SET quantity = %s WHERE item_id = %s", (new_qty, qi_id))
+            cur.execute("UPDATE walk_in_items SET quantity = %s WHERE quotation_item_id = %s AND project_id = %s",
+                        (new_qty, qi_id, project_id))
+            shrunk.append(qi_id)
+
+    if gone:
+        # kept (detached) samples must not block the delete
+        cur.execute("SELECT 1 FROM samples WHERE assigned_quotation_item_id = ANY(%s) LIMIT 1", (gone,))
+        if cur.fetchone():
+            cur.execute("ALTER TABLE samples ALTER COLUMN assigned_quotation_item_id DROP NOT NULL")   # idempotent
+            cur.execute("UPDATE samples SET assigned_quotation_item_id = NULL WHERE assigned_quotation_item_id = ANY(%s)",
+                        (gone,))
+        cur.execute("DELETE FROM test_instances WHERE quotation_item_id = ANY(%s)", (gone,))
+        cur.execute("DELETE FROM walk_in_items WHERE quotation_item_id = ANY(%s) AND project_id = %s", (gone, project_id))
+        cur.execute("DELETE FROM quotation_items WHERE item_id = ANY(%s) AND quotation_id = %s", (gone, quotation_id))
+
+    if shrunk:
+        # slots are numbered 1..quantity; close the gaps the removed slots left (two steps because of the unique key)
+        cur.execute("UPDATE test_instances SET instance_no = instance_no + 1000000 WHERE quotation_item_id = ANY(%s)",
+                    (shrunk,))
+        cur.execute(
+            """
+            UPDATE test_instances t SET instance_no = r.rn
+            FROM (SELECT instance_id,
+                         ROW_NUMBER() OVER (PARTITION BY quotation_item_id ORDER BY instance_no) AS rn
+                  FROM test_instances WHERE quotation_item_id = ANY(%s)) r
+            WHERE t.instance_id = r.instance_id
+            """,
+            (shrunk,),
+        )
+
+    recalc_quotation_totals(cur, quotation_id)
+    sync_instances(cur, quotation_id)
+    return removed
+
+
 @router.delete("/{test_request_id}")
 def delete_test_request(test_request_id: int, mode: str = "gq_only", deleted_by: Optional[int] = None):
     """
     mode=all      -> delete the GQ and every GS (samples), GR, worksheet, result and uploaded report under it.
-    mode=gq_only  -> delete just the GQ. Its samples / GRs / reports are kept (detached from the GQ);
-                     the tests go back to the LP as "not on a GQ yet".
-    In both cases the LP's tests are freed, and GQ numbering for that day continues from the highest
-    number that still exists (delete GQ-..-001 and -002 and the next one is -001 again).
+    mode=gq_only  -> delete just the GQ. Its samples / GRs / reports are kept (detached from the GQ).
+    Walk-in LPs: the GQ's tests are removed from the LP too (they never come back as "not on a GQ yet").
+    Other LPs: the tests are freed and stay on the LP, because they are part of the quotation / LPO.
+    GQ numbering for that day continues from the highest number that still exists
+    (delete GQ-..-001 and -002 and the next one is -001 again).
     """
     if mode not in ("all", "gq_only"):
         raise HTTPException(400, "mode must be 'all' or 'gq_only'")
@@ -1399,13 +1493,25 @@ def delete_test_request(test_request_id: int, mode: str = "gq_only", deleted_by:
                     "WHERE request_id = %s", (test_request_id,))
                 cur.execute("UPDATE gr_reports SET test_request_id = NULL WHERE test_request_id = %s", (test_request_id,))
 
-        # ---- common: free the LP's tests and remove the GQ itself ----
+        # ---- common: remove the GQ itself and deal with the LP's tests it held ----
         cur.execute("DELETE FROM gq_sample_batches WHERE test_request_id = %s", (test_request_id,))
-        cur.execute(
-            "UPDATE test_instances SET test_request_id = NULL, tri_id = NULL, allocated_at = NULL "
-            "WHERE test_request_id = %s", (test_request_id,))
+        held = []
+        if sc["is_walk_in"]:
+            cur.execute(
+                "SELECT quotation_item_id, SUM(COALESCE(quantity, 1)) FROM test_request_items "
+                "WHERE test_request_id = %s AND quotation_item_id IS NOT NULL GROUP BY quotation_item_id",
+                (test_request_id,))
+            held = [(r[0], int(r[1])) for r in cur.fetchall()]
+            cur.execute("DELETE FROM test_instances WHERE test_request_id = %s", (test_request_id,))   # slots go with the GQ
+        else:
+            cur.execute(
+                "UPDATE test_instances SET test_request_id = NULL, tri_id = NULL, allocated_at = NULL "
+                "WHERE test_request_id = %s", (test_request_id,))
         cur.execute("DELETE FROM test_request_items WHERE test_request_id = %s", (test_request_id,))
         cur.execute("DELETE FROM test_requests WHERE test_request_id = %s", (test_request_id,))
+        tests_removed = 0
+        if sc["is_walk_in"] and held and sc["quotation_id"]:
+            tests_removed = _remove_gq_tests_from_lp(cur, sc["project_id"], sc["quotation_id"], held)
 
         try:
             cur.execute("SAVEPOINT audit_sp")
@@ -1437,11 +1543,11 @@ def delete_test_request(test_request_id: int, mode: str = "gq_only", deleted_by:
         except Exception as e:
             print(f"WARN: could not remove report files {files_to_remove}: {e}")
 
-    return {
-        "message": (f"{request_no} deleted together with its samples and reports"
-                    if mode == "all" else f"{request_no} deleted (samples and reports kept)"),
-        "request_no": request_no, "mode": mode,
-    }
+    msg = (f"{request_no} deleted together with its samples and reports"
+           if mode == "all" else f"{request_no} deleted (samples and reports kept)")
+    if tests_removed:
+        msg += f"; {tests_removed} test(s) removed from the LP"
+    return {"message": msg, "request_no": request_no, "mode": mode, "tests_removed": tests_removed}
 
 
 @router.patch("/{test_request_id}")

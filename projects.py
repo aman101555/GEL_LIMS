@@ -155,6 +155,34 @@ def _peek_next_project_no(cur, division: Optional[str], area_code: Optional[str]
     }
 
 
+# ─── Guard: a hand-typed LP number must not be absurdly far above the highest in use ───
+# (this is how LP/169999 once got in and pushed the "next LP" up to 170000)
+MAX_LP_JUMP = 500   # raise this if you ever really need to skip more numbers at once
+
+
+def _assert_lp_not_absurd(cur, lp_number: str):
+    m = re.match(r"^(?:LP|GSL)/(\d+)/", (lp_number or "").strip())
+    if not m:
+        return
+    typed = int(m.group(1))
+    cur.execute(r"""
+        SELECT COALESCE(MAX(num), 0) FROM (
+            SELECT (regexp_match(project_no, '^(?:LP|GSL)/(\d+)/'))[1]::int AS num
+            FROM projects WHERE project_no ~ '^(?:LP|GSL)/\d+/'
+            UNION ALL
+            SELECT (regexp_match(quotation_no, '^WALKIN-(?:LP|GSL)/(\d+)/'))[1]::int AS num
+            FROM quotations WHERE quotation_no ~ '^WALKIN-(?:LP|GSL)/\d+/'
+        ) all_numbers
+    """)
+    highest = cur.fetchone()[0]
+    if highest and typed > highest + MAX_LP_JUMP:
+        raise HTTPException(
+            400,
+            f"{lp_number} is far above the highest LP number in use ({highest}). "
+            f"Please check the number - it would push the next LP up to {typed + 1}.",
+        )
+
+
 def _assert_project_no_free(cur, project_no: str, exclude_project_id: Optional[int] = None):
     """A hand-typed number must not collide with an existing LP or a walk-in's quotation_no."""
     cur.execute(
@@ -374,6 +402,7 @@ def create_project(payload: ProjectCreate):
             if len(override) > 60:
                 raise HTTPException(400, "Project number is too long")
             _assert_project_no_free(cur, override)
+            _assert_lp_not_absurd(cur, override)
             project_no = override
         else:
             project_no = _peek_next_project_no(cur, division, payload.area_code)["project_no"]
@@ -782,18 +811,33 @@ def delete_project(project_id: int):
     cur = conn.cursor()
 
     try:
-        cur.execute("SELECT project_id, project_no, lpo_file FROM projects WHERE project_id = %s", (project_id,))
+        cur.execute("SELECT project_id, project_no, lpo_file, quotation_id FROM projects WHERE project_id = %s", (project_id,))
         row = cur.fetchone()
         if row is None:
             raise HTTPException(404, "Project not found")
 
         project_no = row[1]
         lpo_file = row[2]
+        quotation_id = row[3]
 
         if lpo_file:
             delete_old_lpo_from_supabase(project_id)
 
         cur.execute("DELETE FROM projects WHERE project_id = %s", (project_id,))
+
+        # A walk-in's project owns a dedicated quotation (quotation_no 'WALKIN-LP/xxxx/yy/DXB').
+        # If it is left behind, the next-LP lookup (which also scans quotations) still sees that
+        # number as the highest one, so deleting the LP does not bring the counter back down.
+        # Regular projects use a real quotation (not 'WALKIN-...'), which is never touched here.
+        if quotation_id:
+            cur.execute(
+                "SELECT 1 FROM quotations WHERE quotation_id = %s AND quotation_no LIKE 'WALKIN-%%'",
+                (quotation_id,),
+            )
+            if cur.fetchone():
+                cur.execute("DELETE FROM quotation_items WHERE quotation_id = %s", (quotation_id,))
+                cur.execute("DELETE FROM quotations WHERE quotation_id = %s", (quotation_id,))
+
         conn.commit()
 
         return {"message": f"Project {project_no} deleted successfully", "project_id": project_id}

@@ -71,6 +71,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 from typing import Optional, List
 from datetime import datetime, date
+import re
 import uuid
 from db import get_connection
 from plots import project_context
@@ -234,6 +235,34 @@ def _assert_lp_number_free(cur, lp_number: str, exclude_project_id: int):
     )
     if cur.fetchone():
         raise HTTPException(409, f"{lp_number} is already in use. Choose a different number.")
+
+
+# ─── Guard: a hand-typed LP number must not be absurdly far above the highest in use ───
+# (this is how LP/169999 once got in and pushed the "next LP" up to 170000)
+MAX_LP_JUMP = 500   # raise this if you ever really need to skip more numbers at once
+
+
+def _assert_lp_not_absurd(cur, lp_number: str):
+    m = re.match(r"^(?:LP|GSL)/(\d+)/", (lp_number or "").strip())
+    if not m:
+        return
+    typed = int(m.group(1))
+    cur.execute(r"""
+        SELECT COALESCE(MAX(num), 0) FROM (
+            SELECT (regexp_match(project_no, '^(?:LP|GSL)/(\d+)/'))[1]::int AS num
+            FROM projects WHERE project_no ~ '^(?:LP|GSL)/\d+/'
+            UNION ALL
+            SELECT (regexp_match(quotation_no, '^WALKIN-(?:LP|GSL)/(\d+)/'))[1]::int AS num
+            FROM quotations WHERE quotation_no ~ '^WALKIN-(?:LP|GSL)/\d+/'
+        ) all_numbers
+    """)
+    highest = cur.fetchone()[0]
+    if highest and typed > highest + MAX_LP_JUMP:
+        raise HTTPException(
+            400,
+            f"{lp_number} is far above the highest LP number in use ({highest}). "
+            f"Please check the number - it would push the next LP up to {typed + 1}.",
+        )
 
 
 # ─── Helper: recalculate totals on the project row ────────────────────────────
@@ -892,6 +921,7 @@ def create_lpo(project_id: int, payload: Optional[LPOCreate] = None):
             if len(manual) > 60:
                 raise HTTPException(400, "LP number is too long")
             _assert_lp_number_free(cur, manual, project_id)
+            _assert_lp_not_absurd(cur, manual)
             lp_number = manual
         else:
             lp_number = _generate_lp_number(cur, division)
@@ -962,6 +992,7 @@ def update_lp_number(project_id: int, payload: LPNumberUpdate):
     conn = get_connection()
     cur = conn.cursor()
     try:
+        _assert_lp_not_absurd(cur, payload.lp_number)
         cur.execute("""
             UPDATE projects
             SET project_no = %s
@@ -1155,6 +1186,16 @@ def create_walk_in_gq(project_id: int, payload: WalkInGQCreate):
 
         wanted = {}   # quotation_item_id -> slots to put on this GQ
 
+        # Tests ticked under "On this LP, not on a GQ yet" are counted first, so the reuse check below
+        # only looks at what is still free.
+        for ot in payload.open_tests:
+            if ot.quantity <= 0:
+                raise HTTPException(400, "Quantity must be > 0")
+            cur.execute("SELECT 1 FROM quotation_items WHERE item_id = %s AND quotation_id = %s", (ot.quotation_item_id, quotation_id))
+            if not cur.fetchone():
+                raise HTTPException(404, f"Test {ot.quotation_item_id} is not on this LP")
+            wanted[ot.quotation_item_id] = wanted.get(ot.quotation_item_id, 0) + ot.quantity
+
         for nt in payload.new_tests:
             if nt.quantity <= 0:
                 raise HTTPException(400, "Quantity must be > 0")
@@ -1177,6 +1218,30 @@ def create_walk_in_gq(project_id: int, payload: WalkInGQCreate):
                 if not desc:
                     raise HTTPException(400, "A custom test needs a description")
                 code, std, rate, net_unit = None, nt.test_standard, 0, nt.net_unit
+            # The LP may already carry this test as an open line (typed when the LP was created, or added on
+            # the Walk-In screen). Use that up first. A brand-new line is only added for what is left, otherwise
+            # the old line stays behind under "not on a GQ yet" as a duplicate.
+            cur.execute("""
+                SELECT qi.item_id,
+                       GREATEST(COALESCE(qi.quantity, 1), 1) - COALESCE((
+                           SELECT SUM(COALESCE(tri.quantity, 1)) FROM test_request_items tri
+                           WHERE tri.quotation_item_id = qi.item_id), 0) AS free
+                FROM quotation_items qi
+                WHERE qi.quotation_id = %s AND LOWER(TRIM(qi.description)) = LOWER(TRIM(%s))
+                ORDER BY qi.item_id
+            """, (quotation_id, desc))
+            qty_left = nt.quantity
+            for open_qi, free in cur.fetchall():
+                free = int(free or 0) - wanted.get(open_qi, 0)
+                if qty_left <= 0 or free <= 0:
+                    continue
+                take = min(qty_left, free)
+                wanted[open_qi] = wanted.get(open_qi, 0) + take
+                qty_left -= take
+            if qty_left <= 0:
+                continue
+            nt.quantity = qty_left          # only the rest becomes a new line
+
             cur.execute("""
                 INSERT INTO walk_in_items (project_id, description, test_standard, unit_rate, quantity, net_unit, item_code)
                 VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING item_id
@@ -1186,14 +1251,6 @@ def create_walk_in_gq(project_id: int, payload: WalkInGQCreate):
             wanted[qi_id] = wanted.get(qi_id, 0) + nt.quantity
 
         sync_instances(cur, quotation_id)
-
-        for ot in payload.open_tests:
-            if ot.quantity <= 0:
-                raise HTTPException(400, "Quantity must be > 0")
-            cur.execute("SELECT 1 FROM quotation_items WHERE item_id = %s AND quotation_id = %s", (ot.quotation_item_id, quotation_id))
-            if not cur.fetchone():
-                raise HTTPException(404, f"Test {ot.quotation_item_id} is not on this LP")
-            wanted[ot.quotation_item_id] = wanted.get(ot.quotation_item_id, 0) + ot.quantity
 
         request_no = resolve_request_no(cur, payload.request_no, backdate)
         template_type = payload.template_type or "soil"

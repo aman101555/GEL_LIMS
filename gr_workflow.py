@@ -686,8 +686,9 @@ def catalog_search(test_request_id: int, q: str = "", limit: int = 15):
 
 
 @router.post("/test-requests/{test_request_id}/allocate")
-def allocate_tests(test_request_id: int, payload: AllocIn):
-    """Claim `quantity` free instances of each selected test for this GQ."""
+def allocate_tests(test_request_id: int, payload: AllocIn, with_overview: bool = False):
+    """Claim `quantity` free instances of each selected test for this GQ.
+    with_overview=true also returns the GQ overview, so the mapping screen needs no second request."""
     conn = get_connection()
     cur = conn.cursor()
     try:
@@ -789,12 +790,17 @@ def allocate_tests(test_request_id: int, payload: AllocIn):
             mirror_quotation_to_walkin(cur, quotation_id)   # walk-in LPs: Walk-In screen/invoice read walk_in_items
 
         conn.commit()
-        return {
+        out = {
             "message": f"{len(claimed)} test(s) added to the request"
                        + (" and the LP was updated" if scope_changed else ""),
             "allocated": claimed,
             "lp_synced": scope_changed,    # no prices in the response: technicians never see them
         }
+        if with_overview:
+            ensure_report_ident_columns(conn)
+            cur.execute("SELECT request_no FROM test_requests WHERE test_request_id = %s", (test_request_id,))
+            out["overview"] = _overview(cur, _get_gq(cur, cur.fetchone()[0]))
+        return out
     except HTTPException:
         conn.rollback()
         raise
@@ -1168,11 +1174,14 @@ def search_grs(q: str = "", limit: int = 25):
         term = q.strip()
         if term:
             like = f"%{term}%"
+            # also match with spaces/dashes ignored, so "0912", "091226001" or "0912 26 -001" all find GR-091226-001
+            squashed = "%" + re.sub(r"[\s-]+", "", term) + "%"
             sql += """
             WHERE g.gr_no ILIKE %s OR tr.request_no ILIKE %s
                OR p.project_no ILIKE %s OR p.project_name ILIKE %s
+               OR REPLACE(g.gr_no, '-', '') ILIKE %s OR REPLACE(tr.request_no, '-', '') ILIKE %s
             """
-            params += [like, like, like, like]
+            params += [like, like, like, like, squashed, squashed]
         sql += " ORDER BY g.gr_date DESC, g.gr_seq DESC LIMIT %s"
         params.append(min(max(limit, 1), 100))
         cur.execute(sql, params)
@@ -1377,6 +1386,133 @@ def save_gr_identification(gr_no: str, body: ReportIdentIn):
     except Exception as e:
         conn.rollback()
         raise HTTPException(500, f"Could not save identification: {e}")
+    finally:
+        cur.close()
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Edit a GR number right after it is generated (only the running number; DDMMYY stays the GR's own day).
+#   GET  /gr-number/check?candidate=GR-081226-009&current=GR-081226-005  -> {available, gr_no, reason}
+#   POST /gr-number/rename {renames:[{current,new_no}]}  -> atomic; swaps (5<->6) work.
+# gr_seq moves with the number, so the next GR of that day is always (highest number + 1).
+# A GR that already has a report uploaded can't be renamed (report files/invoices point at its number).
+# ---------------------------------------------------------------------------
+_GR_NO_RE = re.compile(r"^GR-(\d{6})-(\d{1,4})$")
+
+
+def parse_gr_no(text: Optional[str]) -> Optional[Tuple[str, int]]:
+    m = _GR_NO_RE.match(str(text or "").strip().upper())
+    return (m.group(1), int(m.group(2))) if m else None
+
+
+class GrRenameItem(BaseModel):
+    current: str
+    new_no: str
+
+
+class GrRenameIn(BaseModel):
+    renames: List[GrRenameItem]
+
+
+@router.get("/gr-number/check")
+def check_gr_number(candidate: str, current: Optional[str] = None):
+    new = parse_gr_no(candidate)
+    if not new or new[1] < 1:
+        return {"available": False, "gr_no": candidate, "reason": "Use the format GR-DDMMYY-NNN"}
+    norm = f"GR-{new[0]}-{new[1]:03d}"
+    cur_p = parse_gr_no(current) if current else None
+    if current and (not cur_p or cur_p[0] != new[0]):
+        return {"available": False, "gr_no": norm, "reason": "The date part of a GR number can't change"}
+    conn = get_connection()
+    cur = conn.cursor()
+    try:
+        own = f"GR-{cur_p[0]}-{cur_p[1]:03d}" if cur_p else ""
+        cur.execute(
+            """
+            SELECT EXISTS (SELECT 1 FROM gr_reports WHERE gr_no = %s AND gr_no <> %s)
+                OR EXISTS (SELECT 1 FROM reports WHERE report_no = %s)
+            """,
+            (norm, own, norm),
+        )
+        taken = bool(cur.fetchone()[0])
+        return {"available": not taken, "gr_no": norm, "reason": "Already used" if taken else ""}
+    finally:
+        cur.close()
+        conn.close()
+
+
+@router.post("/gr-number/rename")
+def rename_grs(payload: GrRenameIn):
+    if not payload.renames:
+        raise HTTPException(400, "Nothing to rename")
+    conn = get_connection()
+    cur = conn.cursor()
+    try:
+        ensure_report_ident_columns(conn)
+        wanted = {}   # old -> (new, seq)
+        for r in payload.renames:
+            old = (r.current or "").strip().upper()
+            po, pn = parse_gr_no(old), parse_gr_no(r.new_no)
+            if not po:
+                raise HTTPException(400, f"'{r.current}' is not a GR number")
+            if not pn or pn[1] < 1:
+                raise HTTPException(400, f"'{r.new_no}' is not valid. Use the format GR-DDMMYY-NNN")
+            if po[0] != pn[0]:
+                raise HTTPException(400, "The date part of a GR number can't change")
+            new = f"GR-{pn[0]}-{pn[1]:03d}"
+            if old in wanted:
+                raise HTTPException(400, f"{old} is listed twice")
+            if new != old:
+                wanted[old] = (new, pn[1])
+        if not wanted:
+            return {"message": "No changes", "grs": [], "overview": None}
+        news = [v[0] for v in wanted.values()]
+        if len(set(news)) != len(news):
+            raise HTTPException(400, "Two GRs can't get the same number")
+
+        cur.execute("SELECT gr_id, gr_no, gr_date, test_request_id FROM gr_reports WHERE gr_no = ANY(%s)", (list(wanted),))
+        rows = {r[1]: r for r in cur.fetchall()}
+        for old in wanted:
+            if old not in rows:
+                raise HTTPException(404, f"{old} not found")
+        # same lock map_samples takes for that day's numbering, so a new GR can't grab the number meanwhile
+        for d in sorted({r[2] for r in rows.values()}):
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ("gr:" + d.isoformat(),))
+
+        cur.execute("SELECT report_no FROM reports WHERE report_no = ANY(%s) LIMIT 1", (list(wanted),))
+        hit = cur.fetchone()
+        if hit:
+            raise HTTPException(400, f"{hit[0]} already has a report uploaded, so its number can't be changed")
+        cur.execute("SELECT gr_no FROM gr_reports WHERE gr_no = ANY(%s)", (news,))
+        for (n,) in cur.fetchall():
+            if n not in wanted:                      # a number that is moving away is free (swaps)
+                raise HTTPException(400, f"{n} is Not Available")
+        cur.execute("SELECT report_no FROM reports WHERE report_no = ANY(%s) LIMIT 1", (news,))
+        hit = cur.fetchone()
+        if hit:
+            raise HTTPException(400, f"{hit[0]} is Not Available")
+
+        ids = [rows[o][0] for o in wanted]
+        cur.execute("UPDATE gr_reports SET gr_no = 'TMP-' || gr_id::text WHERE gr_id = ANY(%s)", (ids,))
+        for old, (new, seq) in wanted.items():
+            cur.execute("UPDATE gr_reports SET gr_no = %s, gr_seq = %s WHERE gr_id = %s", (new, seq, rows[old][0]))
+
+        gq_id = next(iter(rows.values()))[3]
+        cur.execute("SELECT request_no FROM test_requests WHERE test_request_id = %s", (gq_id,))
+        overview = _overview(cur, _get_gq(cur, cur.fetchone()[0]))
+        conn.commit()
+        return {
+            "message": "GR number updated: " + ", ".join(f"{o} → {v[0]}" for o, v in wanted.items()),
+            "grs": [{"old": o, "new": v[0], "gr_id": rows[o][0]} for o, v in wanted.items()],
+            "overview": overview,
+        }
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(500, f"Error renaming GR: {e}")
     finally:
         cur.close()
         conn.close()
