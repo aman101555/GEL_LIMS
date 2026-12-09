@@ -1,4 +1,5 @@
 import io
+import re
 import smtplib
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -89,6 +90,90 @@ class QuotationItemCreate(BaseModel):
     unit_rate: float
     quantity: int
     net_unit: Optional[str] = None
+    group_name: Optional[str] = None   # when set, the custom test is also saved to price_catalog under this group
+
+
+# ============================================================
+# CUSTOM TESTS -> PRICE CATALOG
+# ============================================================
+# A test typed in through any "+ Custom" form is saved to price_catalog, so it is
+# there next time (search / group browse) instead of having to be typed again.
+# Shared by Quotation Details, Walk-In Customers and the Create Test Request screen.
+
+CUSTOM_TEST_CATALOG_RATE = 50       # AED. Catalogue price of a saved custom test, for the safe side.
+                                    # (the line on the quotation / LP keeps its own rate)
+CUSTOM_TEST_CODE_PREFIX = "CUS"     # CUS-0001, CUS-0002 ...
+
+CATALOG_GROUPS = [
+    "Admixture", "Aggregate", "Asphalt", "Blocks/Tiles", "Cement/Materials",
+    "Concrete", "Fresh Concrete", "Geotechnical", "Grout", "Hardened Concrete",
+    "In-Situ", "Lab", "Microbiology", "NDT", "Rebound", "Soil", "Steel",
+    "Storage", "Water", "Waterproofing",
+]
+
+
+def _canonical_catalog_group(group_name):
+    key = re.sub(r"\s+", "", group_name or "").lower()
+    if not key:
+        raise HTTPException(400, "Select a group for the custom test")
+    for g in CATALOG_GROUPS:
+        if re.sub(r"\s+", "", g).lower() == key:
+            return g
+    raise HTTPException(400, f"Unknown group '{group_name}'")
+
+
+def save_custom_test_to_catalog(cur, description, test_standard, group_name):
+    """
+    Save a custom test to price_catalog (active, CUSTOM_TEST_CATALOG_RATE AED) and return its row.
+    Runs on the caller's cursor, so it commits / rolls back together with the item being added.
+    If an active catalog test with the same description + standard + group already exists it is
+    reused (created=False) rather than duplicated.
+    """
+    desc = (description or "").strip()
+    if not desc:
+        raise HTTPException(400, "A custom test needs a description")
+    std = (test_standard or "").strip() or None
+    group = _canonical_catalog_group(group_name)
+
+    # one at a time, so two people saving at once cannot be given the same code
+    cur.execute("SELECT pg_advisory_xact_lock(hashtext('price_catalog_custom_test'))")
+
+    cur.execute("""
+        SELECT catalog_id, code, unit_rate, unit
+        FROM price_catalog
+        WHERE active IS DISTINCT FROM FALSE
+          AND group_name = %s
+          AND LOWER(TRIM(description)) = LOWER(%s)
+          AND LOWER(COALESCE(TRIM(test_standard), '')) = LOWER(%s)
+        ORDER BY catalog_id
+        LIMIT 1
+    """, (group, desc, std or ""))
+    row = cur.fetchone()
+    if row:
+        return {
+            "catalog_id": row[0], "code": row[1], "description": desc, "test_standard": std,
+            "unit_rate": float(row[2]) if row[2] is not None else float(CUSTOM_TEST_CATALOG_RATE),
+            "unit": row[3], "active": True, "group_name": group, "created": False,
+        }
+
+    prefix = CUSTOM_TEST_CODE_PREFIX
+    cur.execute(
+        f"SELECT COALESCE(MAX(CAST(SUBSTRING(code FROM {len(prefix) + 2}) AS INTEGER)), 0) "
+        f"FROM price_catalog WHERE code ~ %s",
+        (f"^{prefix}-[0-9]+$",),
+    )
+    code = f"{prefix}-{cur.fetchone()[0] + 1:04d}"
+
+    cur.execute("""
+        INSERT INTO price_catalog (code, description, test_standard, unit_rate, active, group_name)
+        VALUES (%s, %s, %s, %s, TRUE, %s)
+        RETURNING catalog_id
+    """, (code, desc, std, CUSTOM_TEST_CATALOG_RATE, group))
+    return {
+        "catalog_id": cur.fetchone()[0], "code": code, "description": desc, "test_standard": std,
+        "unit_rate": float(CUSTOM_TEST_CATALOG_RATE), "unit": None, "active": True,
+        "group_name": group, "created": True,
+    }
 
 
 class SendEmailPayload(BaseModel):
@@ -334,11 +419,17 @@ def add_item(quotation_id: int, item: QuotationItemCreate):
         if item.unit_rate < 0 or item.quantity <= 0:
             raise HTTPException(400, "Invalid unit_rate or quantity")
 
+        # Save the custom test to the price catalog too, so it does not have to be typed again
+        catalog_item = None
+        if item.group_name:
+            catalog_item = save_custom_test_to_catalog(cur, item.description, item.test_standard, item.group_name)
+
         cur.execute("""
-            INSERT INTO quotation_items (quotation_id, description, test_standard, unit_rate, quantity, net_unit)
-            VALUES (%s, %s, %s, %s, %s, %s)
+            INSERT INTO quotation_items (quotation_id, item_code, description, test_standard, unit_rate, quantity, net_unit)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
             RETURNING item_id
-        """, (quotation_id, item.description, item.test_standard, item.unit_rate, item.quantity, item.net_unit))
+        """, (quotation_id, catalog_item["code"] if catalog_item else None,
+              item.description, item.test_standard, item.unit_rate, item.quantity, item.net_unit))
 
         item_id = cur.fetchone()[0]
 
@@ -363,6 +454,7 @@ def add_item(quotation_id: int, item: QuotationItemCreate):
             "message": "Item added",
             "item_id": item_id,
             "quotation_id": quotation_id,
+            "catalog_item": catalog_item,
             "totals": {
                 "total_amount": float(totals[0]),
                 "vat": float(totals[1]),
@@ -370,6 +462,9 @@ def add_item(quotation_id: int, item: QuotationItemCreate):
             },
         }
 
+    except HTTPException:
+        conn.rollback()
+        raise
     except Exception as e:
         conn.rollback()
         raise HTTPException(500, str(e))

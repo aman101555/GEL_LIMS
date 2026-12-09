@@ -121,6 +121,7 @@ class WalkInItemCreate(BaseModel):
     quantity: int = 1
     net_unit: Optional[str] = None
     item_code: Optional[str] = None
+    group_name: Optional[str] = None   # when set, the custom test is also saved to price_catalog under this group
 
 
 class WalkInItemFromCatalog(BaseModel):
@@ -634,6 +635,14 @@ def add_item(project_id: int, payload: WalkInItemCreate):
         if payload.unit_rate < 0:
             raise HTTPException(400, "Unit rate cannot be negative")
 
+        # Save the custom test to the price catalog too, so it does not have to be typed again
+        catalog_item = None
+        item_code = payload.item_code
+        if payload.group_name:
+            from quotations import save_custom_test_to_catalog   # lazy: avoids import cycles
+            catalog_item = save_custom_test_to_catalog(cur, payload.description, payload.test_standard, payload.group_name)
+            item_code = item_code or catalog_item["code"]
+
         cur.execute("""
             INSERT INTO walk_in_items
                 (project_id, description, test_standard, unit_rate, quantity, net_unit, item_code)
@@ -641,7 +650,7 @@ def add_item(project_id: int, payload: WalkInItemCreate):
             RETURNING item_id
         """, (
             project_id, payload.description, payload.test_standard,
-            payload.unit_rate, payload.quantity, payload.net_unit, payload.item_code
+            payload.unit_rate, payload.quantity, payload.net_unit, item_code
         ))
         item_id = cur.fetchone()[0]
 
@@ -650,7 +659,7 @@ def add_item(project_id: int, payload: WalkInItemCreate):
         quotation_item_id, lp_number = _sync_item_to_quotation(
             cur, project_id, item_id,
             payload.description, payload.test_standard,
-            payload.unit_rate, payload.quantity, payload.net_unit, payload.item_code
+            payload.unit_rate, payload.quantity, payload.net_unit, item_code
         )
 
         conn.commit()
@@ -663,6 +672,7 @@ def add_item(project_id: int, payload: WalkInItemCreate):
             "totals": {"total_amount": total, "vat": vat, "grand_total": grand_total},
             "synced_to_test_requests": quotation_item_id is not None,
             "lp_number": lp_number,
+            "catalog_item": catalog_item,
         }
     except HTTPException:
         raise
@@ -1136,6 +1146,7 @@ class WalkInGQNewTest(BaseModel):
     test_standard: Optional[str] = None
     net_unit: Optional[str] = None
     quantity: int = 1
+    group_name: Optional[str] = None       # custom test only: saved to price_catalog under this group
 
 
 class WalkInGQOpenTest(BaseModel):
@@ -1185,6 +1196,7 @@ def create_walk_in_gq(project_id: int, payload: WalkInGQCreate):
         cur.execute("SELECT quotation_id FROM quotations WHERE quotation_id = %s FOR UPDATE", (quotation_id,))
 
         wanted = {}   # quotation_item_id -> slots to put on this GQ
+        catalog_added = {}   # catalog_id -> row, custom tests saved to the price catalog by this GQ
 
         # Tests ticked under "On this LP, not on a GQ yet" are counted first, so the reuse check below
         # only looks at what is still free.
@@ -1218,6 +1230,13 @@ def create_walk_in_gq(project_id: int, payload: WalkInGQCreate):
                 if not desc:
                     raise HTTPException(400, "A custom test needs a description")
                 code, std, rate, net_unit = None, nt.test_standard, 0, nt.net_unit
+                if nt.group_name:
+                    # save it to the price catalog too, so it is there next time. The line itself keeps rate 0
+                    # (the rate is set per GQ on the Walk-In screen, as before); the catalogue price is 50 AED.
+                    from quotations import save_custom_test_to_catalog   # lazy: avoids import cycles
+                    cat_row = save_custom_test_to_catalog(cur, desc, std, nt.group_name)
+                    code = cat_row["code"]
+                    catalog_added[cat_row["catalog_id"]] = cat_row
             # The LP may already carry this test as an open line (typed when the LP was created, or added on
             # the Walk-In screen). Use that up first. A brand-new line is only added for what is left, otherwise
             # the old line stays behind under "not on a GQ yet" as a duplicate.
@@ -1300,6 +1319,7 @@ def create_walk_in_gq(project_id: int, payload: WalkInGQCreate):
             "project_id": project_id,
             "project_no": project_no,
             "tests": len(wanted),
+            "catalog_added": list(catalog_added.values()),
             "message": f"{request_no} generated",
         }
     except HTTPException:
