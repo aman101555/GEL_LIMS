@@ -1,4 +1,4 @@
-import{r as o,A as s,j as e}from"./index-DWNijsKd.js";const X=`
+import{r as o,A as s,j as e}from"./index-ClMIr5zC.js";const X=`
   .pc-wrap { font-family: 'Segoe UI', sans-serif; padding: 28px; background: #f8f9fb; min-height: 100vh; }
   .pc-header { margin-bottom: 24px; }
   .pc-header h2 { font-size: 30px; font-weight: 700; color: #111827; margin: 0 0 4px; }
