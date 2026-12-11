@@ -11,6 +11,7 @@ import supabase
 
 from supabase import create_client, Client
 from plots import project_context
+from advance_payments import ensure_client_trn_column
 from template_processor import CoverSheetTemplateProcessor, WorkInstructionTemplateProcessor, BoreholeLogTemplateProcessor, SampleDescriptionTemplateProcessor
 
 SUPABASE_URL = "https://hqwgkmbjmcxpxbwccclo.supabase.co"
@@ -509,6 +510,17 @@ def get_project_details(project_id: int):
             contractor_value = row[18]  # contractor field
             phone_value = row[19]       # phone_no field
 
+        # Customer TRN of the linked client (shared clients.trn, same value Walk-In / Generate Invoice use)
+        client_trn = None
+        if row[3]:
+            try:
+                ensure_client_trn_column(cur)
+                cur.execute("SELECT trn FROM clients WHERE client_id = %s", (row[3],))
+                _t = cur.fetchone()
+                client_trn = _t[0] if _t else None
+            except Exception:
+                client_trn = None
+
         ctx = project_context(cur, project_id)   # this project's test requests (no tests)
         return {
             "project_id":            row[0],
@@ -526,6 +538,7 @@ def get_project_details(project_id: int):
             "quotation_no":          row[12],
             "client_name":           row[13],
             "client_address":        row[14],
+            "client_trn":            client_trn,
             "client_contact_person": row[15],
             "consultant":            row[16],
             "plot_no":               row[17],
@@ -545,6 +558,80 @@ def get_project_details(project_id: int):
     finally:
         cur.close()
         conn.close()
+
+# ------------------------------
+# GQs OF A PROJECT (with tests, rates and amounts) - same shape as GET /walkin/{id}/gqs
+# ------------------------------
+def _gr_nos_by_tri(cur, tri_ids):
+    """{tri_id: [gr_no, ...]} - the GR(s) each GQ test was put into (samples.assigned_tri_id -> samples.gr_id)."""
+    if not tri_ids:
+        return {}
+    cur.execute("""
+        SELECT DISTINCT s.assigned_tri_id, g.gr_no, g.gr_date, g.gr_seq
+        FROM samples s
+        JOIN gr_reports g ON g.gr_id = s.gr_id
+        WHERE s.assigned_tri_id = ANY(%s)
+        ORDER BY g.gr_date, g.gr_seq
+    """, (list(tri_ids),))
+    out = {}
+    for tri_id, gr_no, _d, _s in cur.fetchall():
+        out.setdefault(tri_id, [])
+        if gr_no not in out[tri_id]:
+            out[tri_id].append(gr_no)
+    return out
+
+
+@router.get("/{project_id}/gqs", summary="GQs of a project with their tests, rates and amounts")
+def list_project_gqs(project_id: int):
+    """Used by the View Projects modal so it can show the same GQ list / totals as the Walk-In view.
+    Rates come from the quotation items the GQ tests were picked from."""
+    conn = get_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT 1 FROM projects WHERE project_id = %s", (project_id,))
+        if not cur.fetchone():
+            raise HTTPException(404, "Project not found")
+
+        cur.execute("""
+            SELECT test_request_id, request_no, status, created_at
+            FROM test_requests WHERE project_id = %s
+            ORDER BY created_at DESC, test_request_id DESC
+        """, (project_id,))
+        gqs = [{"test_request_id": r[0], "request_no": r[1], "status": r[2],
+                "created_at": str(r[3]) if r[3] else None, "items": []} for r in cur.fetchall()]
+        by_id = {g["test_request_id"]: g for g in gqs}
+
+        cur.execute("""
+            SELECT tri.test_request_id, tri.tri_id, COALESCE(tri.quantity, 1),
+                   qi.description, qi.test_standard, qi.net_unit, COALESCE(qi.unit_rate, 0)
+            FROM test_request_items tri
+            JOIN test_requests tr ON tr.test_request_id = tri.test_request_id
+            JOIN quotation_items qi ON qi.item_id = tri.quotation_item_id
+            WHERE tr.project_id = %s
+            ORDER BY tri.tri_id
+        """, (project_id,))
+        for (gq_id, tri_id, qty, desc, std, net_unit, rate) in cur.fetchall():
+            rate = float(rate or 0)
+            by_id[gq_id]["items"].append({
+                "tri_id": tri_id, "item_id": None,
+                "description": desc, "test_standard": std, "net_unit": net_unit,
+                "quantity": qty, "unit_rate": rate, "amount": round(rate * qty, 2),
+            })
+        # GR number(s) of each GQ test (shown in the Report column)
+        _grs = _gr_nos_by_tri(cur, [i["tri_id"] for g in gqs for i in g["items"]])
+        for g in gqs:
+            for i in g["items"]:
+                i["gr_nos"] = _grs.get(i["tri_id"], [])
+
+        return {"gqs": gqs, "unassigned": []}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(500, str(e))
+    finally:
+        cur.close()
+        conn.close()
+
 
 # ------------------------------
 # UPDATE PROJECT

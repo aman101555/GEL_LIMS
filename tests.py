@@ -742,7 +742,8 @@ def get_all_test_requests():
                 p.project_no,
                 p.project_name,
                 tr.template_type,
-                p.plot_no
+                p.plot_no,
+                CASE WHEN COALESCE(p.is_walk_in, FALSE) THEN COALESCE(NULLIF(TRIM(p.walk_in_client), ''), NULLIF(TRIM(p.contractor), '')) ELSE NULLIF(TRIM(p.contractor), '') END AS contractor
             FROM test_requests tr
             JOIN projects p ON tr.project_id = p.project_id
             ORDER BY tr.created_at::date DESC, tr.test_request_id DESC
@@ -760,7 +761,8 @@ def get_all_test_requests():
                 "project_name": row[7],
                 "template_type": row[8] or "soil",
                 # [Project No. - Plot No.]  (1 LP = 1 plot)
-                "plot_ref": f"{row[6]}-{row[9]}" if row[9] else row[6]
+                "plot_ref": f"{row[6]}-{row[9]}" if row[9] else row[6],
+                "contractor": row[10] or "",   # walk-in: walk_in_client (the Contractor on the walk-in screen)
             }
             for row in cur.fetchall()
         ]
@@ -1155,7 +1157,8 @@ def get_test_request(test_request_id: int):
         cur.execute("""
             SELECT tr.test_request_id, tr.request_no, tr.status, tr.project_id,
                    tr.requested_by, tr.created_at,
-                   p.project_no, p.project_name, tr.template_type
+                   p.project_no, p.project_name, tr.template_type,
+                   CASE WHEN COALESCE(p.is_walk_in, FALSE) THEN COALESCE(NULLIF(TRIM(p.walk_in_client), ''), NULLIF(TRIM(p.contractor), '')) ELSE NULLIF(TRIM(p.contractor), '') END AS contractor
             FROM test_requests tr
             JOIN projects p ON tr.project_id = p.project_id
             WHERE tr.test_request_id = %s
@@ -1242,6 +1245,7 @@ def get_test_request(test_request_id: int):
             "project_no": header[6],
             "project_name": header[7],
             "template_type": header[8] or "soil",
+            "contractor": header[9] or "",
             "items": items,
             "samples": list(gs_map.values()),
             "grs": grs,
@@ -1731,12 +1735,29 @@ def update_item_standard(item_id: int, payload: ItemStandardUpdate):
             UPDATE quotation_items
             SET test_standard = %s
             WHERE item_id = %s
-            RETURNING item_id, description, test_standard
+            RETURNING item_id, description, test_standard, catalog_id, item_code
         """, (standard, item_id))
 
         row = cur.fetchone()
         if row is None:
             raise HTTPException(404, "Quotation item not found")
+
+        # Walk-in lines keep their own copy; keep it in step (the GQ views read it first)
+        cur.execute("UPDATE walk_in_items SET test_standard = %s WHERE quotation_item_id = %s", (standard, item_id))
+
+        # Remember the standard in the price catalogue so the next time this test is added it is already there.
+        # Linked row first; otherwise only an unambiguous match on code + name.
+        catalog_id = row[3]
+        if catalog_id is None and row[4]:
+            cur.execute("""
+                SELECT catalog_id FROM price_catalog
+                WHERE active = TRUE AND code = %s AND LOWER(TRIM(description)) = LOWER(TRIM(%s))
+            """, (row[4], row[1]))
+            hits = cur.fetchall()
+            if len(hits) == 1:
+                catalog_id = hits[0][0]
+        if catalog_id is not None:
+            cur.execute("UPDATE price_catalog SET test_standard = %s WHERE catalog_id = %s", (standard, catalog_id))
 
         conn.commit()
 
@@ -1744,6 +1765,7 @@ def update_item_standard(item_id: int, payload: ItemStandardUpdate):
             "item_id": row[0],
             "description": row[1],
             "test_standard": row[2],
+            "catalog_id": catalog_id,
         }
 
     except HTTPException:

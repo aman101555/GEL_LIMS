@@ -551,6 +551,207 @@ def _add_catalog_test(cur, quotation_id: int, catalog_id: int, qty: int) -> int:
     return cur.fetchone()[0]
 
 
+# ---------------------------------------------------------------------------
+# "Update Test Request": open an existing GQ for editing (quantity / standard / remove / add tests).
+# The GQ number, GS numbers and GR numbers are never touched.
+# ---------------------------------------------------------------------------
+@router.get("/gq/{request_no}/edit-context")
+def gq_edit_context(request_no: str):
+    conn = get_connection()
+    cur = conn.cursor()
+    try:
+        gq = _get_gq(cur, request_no)
+        if gq["quotation_id"] is not None:
+            sync_instances(cur, gq["quotation_id"])
+            conn.commit()
+        cur.execute(
+            """
+            SELECT tri.tri_id, tri.quotation_item_id, qi.description, qi.test_standard, COALESCE(tri.quantity, 0),
+                   EXISTS (SELECT 1 FROM samples s JOIN test_instances ti ON ti.instance_id = s.test_instance_id
+                           WHERE ti.tri_id = tri.tri_id)
+            FROM test_request_items tri
+            JOIN quotation_items qi ON qi.item_id = tri.quotation_item_id
+            WHERE tri.test_request_id = %s
+            ORDER BY tri.tri_id
+            """,
+            (gq["test_request_id"],),
+        )
+        items = [
+            {"tri_id": r[0], "item_id": r[1], "description": r[2], "test_standard": r[3],
+             "quantity": r[4], "has_samples": bool(r[5])}
+            for r in cur.fetchall()
+        ]
+        return {**gq, "items": items}
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(500, f"Error opening test request: {e}")
+    finally:
+        cur.close()
+        conn.close()
+
+
+@router.delete("/test-requests/{test_request_id}/items/{tri_id}")
+def remove_test_from_gq(test_request_id: int, tri_id: int):
+    """Take a test off a GQ. Its slots go back to the LP (nothing is deleted from the LP)."""
+    conn = get_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            "SELECT tri.quotation_item_id, qi.description, p.quotation_id "
+            "FROM test_request_items tri "
+            "JOIN quotation_items qi ON qi.item_id = tri.quotation_item_id "
+            "JOIN test_requests tr ON tr.test_request_id = tri.test_request_id "
+            "JOIN projects p ON p.project_id = tr.project_id "
+            "WHERE tri.tri_id = %s AND tri.test_request_id = %s",
+            (tri_id, test_request_id),
+        )
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(404, "Test not found on this request")
+        _, description, quotation_id = row
+        if quotation_id is not None:
+            cur.execute("SELECT quotation_id FROM quotations WHERE quotation_id = %s FOR UPDATE", (quotation_id,))
+        cur.execute(
+            "SELECT 1 FROM samples s JOIN test_instances ti ON ti.instance_id = s.test_instance_id "
+            "WHERE ti.tri_id = %s LIMIT 1",
+            (tri_id,),
+        )
+        if cur.fetchone():
+            raise HTTPException(400, f"Samples are already created for '{description}', so it can't be removed.")
+        cur.execute(
+            "UPDATE test_instances SET test_request_id = NULL, tri_id = NULL, allocated_at = NULL WHERE tri_id = %s",
+            (tri_id,),
+        )
+        cur.execute("DELETE FROM test_request_items WHERE tri_id = %s", (tri_id,))
+        if quotation_id is not None:
+            sync_instances(cur, quotation_id)
+        conn.commit()
+        return {"message": f"{description} removed from the request"}
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(500, f"Error removing test: {e}")
+    finally:
+        cur.close()
+        conn.close()
+
+
+class GqQtyBody(BaseModel):
+    quantity: int
+
+
+def _shrink_item(cur, quotation_id: int, item_id: int, new_qty: int) -> None:
+    """quotation_items.quantity = new_qty (keeps `amount` proportional when it is a plain column)."""
+    cur.execute("SAVEPOINT shrink_item")
+    try:
+        cur.execute(
+            """
+            UPDATE quotation_items
+            SET amount = CASE WHEN amount IS NOT NULL AND GREATEST(COALESCE(quantity,1),1) > 0
+                              THEN amount / GREATEST(COALESCE(quantity,1),1) * %s ELSE amount END,
+                quantity = %s
+            WHERE item_id = %s AND quotation_id = %s
+            """,
+            (new_qty, new_qty, item_id, quotation_id),
+        )
+    except Exception:
+        cur.execute("ROLLBACK TO SAVEPOINT shrink_item")   # `amount` is a generated column here
+        cur.execute("UPDATE quotation_items SET quantity = %s WHERE item_id = %s AND quotation_id = %s",
+                    (new_qty, item_id, quotation_id))
+    cur.execute("RELEASE SAVEPOINT shrink_item")
+
+
+@router.put("/test-requests/{test_request_id}/items/{tri_id}/quantity")
+def set_gq_test_quantity(test_request_id: int, tri_id: int, payload: GqQtyBody):
+    """
+    Update Test Request: change how many of a test this GQ holds.
+      Up   -> takes free slots; if the LP has too few, the LP quantity grows by the shortfall.
+      Down -> releases this GQ's highest slots that have no samples; the LP quantity follows
+              (only by slots nobody holds), so the invoice matches. Works even when other GQs hold the test.
+    """
+    new_qty = payload.quantity
+    if new_qty <= 0:
+        raise HTTPException(400, "Quantity must be greater than zero")
+    conn = get_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            """
+            SELECT tri.quotation_item_id, GREATEST(COALESCE(tri.quantity,0),0), tr.status, p.quotation_id
+            FROM test_request_items tri
+            JOIN test_requests tr ON tr.test_request_id = tri.test_request_id
+            JOIN projects p ON p.project_id = tr.project_id
+            WHERE tri.tri_id = %s AND tri.test_request_id = %s
+            """,
+            (tri_id, test_request_id),
+        )
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(404, "Test not found on this request")
+        item_id, old_qty, status, quotation_id = row
+        if new_qty == old_qty:
+            return {"quantity": new_qty, "changed": False}
+        if status not in ("PENDING_SAMPLES", "SAMPLES_RECEIVED"):
+            raise HTTPException(400, f"Cannot modify items in {status} status")
+        if quotation_id is None:
+            raise HTTPException(400, "This request has no quotation to take slots from")
+
+        cur.execute("SELECT quotation_id FROM quotations WHERE quotation_id = %s FOR UPDATE", (quotation_id,))
+        sync_instances(cur, quotation_id)
+        lp_changed = False
+
+        if new_qty > old_qty:
+            extra = new_qty - old_qty
+            cur.execute(
+                "SELECT COUNT(*) FROM test_instances WHERE quotation_item_id = %s AND test_request_id IS NULL",
+                (item_id,),
+            )
+            free = cur.fetchone()[0]
+            if free < extra:
+                _grow_item(cur, quotation_id, item_id, extra - free)
+                lp_changed = True
+            cur.execute("UPDATE test_request_items SET quantity = %s WHERE tri_id = %s", (new_qty, tri_id))
+            rebalance_tri(cur, tri_id)          # creates the new slots and claims them
+        else:
+            cur.execute("UPDATE test_request_items SET quantity = %s WHERE tri_id = %s", (new_qty, tri_id))
+            rebalance_tri(cur, tri_id)          # releases the surplus (400 if samples are in the way)
+            cur.execute(
+                """
+                SELECT GREATEST(COALESCE(qi.quantity,1),1),
+                       (SELECT COUNT(*) FROM test_instances ti WHERE ti.quotation_item_id = qi.item_id AND ti.test_request_id IS NOT NULL),
+                       (SELECT COUNT(*) FROM test_instances ti WHERE ti.quotation_item_id = qi.item_id AND ti.test_request_id IS NULL)
+                FROM quotation_items qi WHERE qi.item_id = %s AND qi.quotation_id = %s
+                """,
+                (item_id, quotation_id),
+            )
+            lp_qty, held, free = cur.fetchone()
+            shrink = min(old_qty - new_qty, free)
+            if shrink > 0:
+                _shrink_item(cur, quotation_id, item_id, max(lp_qty - shrink, held, 1))
+                sync_instances(cur, quotation_id)   # drops the now-unneeded free slots
+                lp_changed = True
+
+        if lp_changed:
+            recalc_quotation_totals(cur, quotation_id)
+            mirror_quotation_to_walkin(cur, quotation_id)
+        conn.commit()
+        return {"quantity": new_qty, "changed": True, "lp_updated": lp_changed}
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(500, f"Error updating quantity: {e}")
+    finally:
+        cur.close()
+        conn.close()
+
+
 # ===========================================================================
 # 1. Test availability + allocation to a GQ
 # ===========================================================================

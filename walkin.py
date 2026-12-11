@@ -1134,6 +1134,41 @@ def get_catalog():
         conn.close()
 
 
+class CatalogStandardUpdate(BaseModel):
+    test_standard: str
+
+
+@router.patch("/catalog/items/{catalog_id}/standard", summary="Remember a test's standard in the price catalog")
+def update_catalog_standard(catalog_id: int, payload: CatalogStandardUpdate):
+    """Save Standard on the Create Test Request screen, for a catalogue test that is staged but not on a
+    GQ yet: the standard goes into the catalogue at once, so the test comes back with it next time.
+    (The name is NOT touched here: a renamed test is only saved when the GQ is created.)"""
+    standard = (payload.test_standard or "").strip()
+    if not standard:
+        raise HTTPException(400, "test_standard cannot be empty")
+    conn = get_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            "UPDATE price_catalog SET test_standard = %s WHERE catalog_id = %s RETURNING catalog_id, test_standard",
+            (standard, catalog_id),
+        )
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(404, "Catalog test not found")
+        conn.commit()
+        return {"catalog_id": row[0], "test_standard": row[1]}
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(500, str(e))
+    finally:
+        cur.close()
+        conn.close()
+
+
 # ─── 12. GQ-FIRST FLOW (Create Test Request screen) ─────────────────────────────
 # A walk-in LP gets its tests on the Create Test Request screen: the tests are
 # staged there and saved together with the GQ in ONE transaction, so an abandoned screen
@@ -1197,6 +1232,7 @@ def create_walk_in_gq(project_id: int, payload: WalkInGQCreate):
 
         wanted = {}   # quotation_item_id -> slots to put on this GQ
         catalog_added = {}   # catalog_id -> row, custom tests saved to the price catalog by this GQ
+        catalog_updated = {} # catalog_id -> {description, test_standard}: names / standards edited here, remembered
 
         # Tests ticked under "On this LP, not on a GQ yet" are counted first, so the reuse check below
         # only looks at what is still free.
@@ -1220,11 +1256,20 @@ def create_walk_in_gq(project_id: int, payload: WalkInGQCreate):
                 if not cat:
                     raise HTTPException(404, f"Catalog test {nt.catalog_id} not found")
                 code, desc, std, rate = cat
+                cat_desc, cat_std = desc, std
                 if nt.description and nt.description.strip():
                     desc = nt.description.strip()       # name edited on the Create Test Request screen; code, rate stay from the catalogue
                 if nt.test_standard and nt.test_standard.strip():
                     std = nt.test_standard.strip()      # standard picked/edited on the Create Test Request screen
                 net_unit = nt.net_unit
+                # Remember the edited name / standard in the price catalogue, so the next time this test is
+                # added it already carries them (no retyping). Saved in the same transaction as the GQ.
+                if desc != cat_desc or std != cat_std:
+                    cur.execute(
+                        "UPDATE price_catalog SET description = %s, test_standard = %s WHERE catalog_id = %s",
+                        (desc, std, nt.catalog_id),
+                    )
+                    catalog_updated[nt.catalog_id] = {"catalog_id": nt.catalog_id, "description": desc, "test_standard": std}
             else:
                 desc = (nt.description or "").strip()
                 if not desc:
@@ -1267,6 +1312,10 @@ def create_walk_in_gq(project_id: int, payload: WalkInGQCreate):
             """, (project_id, desc, std, rate, nt.quantity, net_unit, code))
             wi_id = cur.fetchone()[0]
             qi_id, _lp = _sync_item_to_quotation(cur, project_id, wi_id, desc, std, rate, nt.quantity, net_unit, code)
+            if nt.catalog_id:
+                # link the line to its catalogue row, so a standard edited later also reaches the catalogue
+                cur.execute("UPDATE quotation_items SET catalog_id = %s WHERE item_id = %s AND catalog_id IS NULL",
+                            (nt.catalog_id, qi_id))
             wanted[qi_id] = wanted.get(qi_id, 0) + nt.quantity
 
         sync_instances(cur, quotation_id)
@@ -1320,6 +1369,7 @@ def create_walk_in_gq(project_id: int, payload: WalkInGQCreate):
             "project_no": project_no,
             "tests": len(wanted),
             "catalog_added": list(catalog_added.values()),
+            "catalog_updated": list(catalog_updated.values()),
             "message": f"{request_no} generated",
         }
     except HTTPException:
@@ -1331,6 +1381,25 @@ def create_walk_in_gq(project_id: int, payload: WalkInGQCreate):
     finally:
         cur.close()
         conn.close()
+
+
+def _gr_nos_by_tri(cur, tri_ids):
+    """{tri_id: [gr_no, ...]} - the GR(s) each GQ test was put into (samples.assigned_tri_id -> samples.gr_id)."""
+    if not tri_ids:
+        return {}
+    cur.execute("""
+        SELECT DISTINCT s.assigned_tri_id, g.gr_no, g.gr_date, g.gr_seq
+        FROM samples s
+        JOIN gr_reports g ON g.gr_id = s.gr_id
+        WHERE s.assigned_tri_id = ANY(%s)
+        ORDER BY g.gr_date, g.gr_seq
+    """, (list(tri_ids),))
+    out = {}
+    for tri_id, gr_no, _d, _s in cur.fetchall():
+        out.setdefault(tri_id, [])
+        if gr_no not in out[tri_id]:
+            out[tri_id].append(gr_no)
+    return out
 
 
 @router.get("/{project_id}/gqs", summary="GQs of a walk-in LP with their tests, rates and amounts")
@@ -1375,6 +1444,12 @@ def list_walk_in_gqs(project_id: int):
                 "quantity": qty, "unit_rate": rate, "amount": round(rate * qty, 2),
                 "invoiced": bool(invoiced), "pa_generated": bool(pa),
             })
+
+        # GR number(s) of each GQ test (shown in the Report column)
+        _grs = _gr_nos_by_tri(cur, [i["tri_id"] for g in gqs for i in g["items"]])
+        for g in gqs:
+            for i in g["items"]:
+                i["gr_nos"] = _grs.get(i["tri_id"], [])
 
         # Tests on the LP that are not on any GQ yet (e.g. the ones typed when the LP was created)
         cur.execute("""
